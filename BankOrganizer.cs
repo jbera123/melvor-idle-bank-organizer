@@ -84,6 +84,8 @@ public sealed class BankOrganizerMod : IMod
             var inv = bank.Inventory;
             var inbox = inv.InventoryTabs.FirstOrDefault(t => string.Equals(t.Label, Tabs[Inbox].Name, StringComparison.OrdinalIgnoreCase));
             if (inbox == null || inbox.Stacks.Count == 0) return;
+            // OneStyle can change an item in place (Make Rare, Reroll keep its id): read its affixes afresh each time.
+            _osCache.Clear();
             var tabs = new BankTabInventory[TabCount];
             for (int i = 0; i < TabCount; i++)
             {
@@ -93,7 +95,9 @@ public sealed class BankOrganizerMod : IMod
                 if (tabs[i] == null) return;
             }
             _busy = true;
-            var pending = inbox.Stacks.Where(st => { int t = Classify(st.Item); return t > 0 && tabs[t] != inbox; }).ToArray();
+            // A locked stack never goes to Junk (as in Apply): OneStyle's Ember enchant puts the new item in the bank and
+            // locks it right away, so without this a freshly enchanted item could be moved to Junk. It stays in Inbox.
+            var pending = inbox.Stacks.Where(st => { int t = Classify(st.Item); return t > 0 && tabs[t] != inbox && !(t == Junk && st.IsLocked); }).ToArray();
             if (pending.Length == 0) return;
             var selected = inv.SelectedTab;
             int inboxIdx = inv.InventoryTabs.IndexOf(inbox);
@@ -105,7 +109,7 @@ public sealed class BankOrganizerMod : IMod
                 {
                     int target = Classify(st.Item);
                     int idx = IndexOf(inbox, st);
-                    if (idx < 0) continue;
+                    if (idx < 0 || (target == Junk && st.IsLocked)) continue;
                     inv.DefaultItemTabs[st.Item] = tabs[target];
                     if (inv.SelectedTab != inbox) inv.SelectTabAt(inboxIdx);
                     inv.MoveStackToTab(idx, inv.InventoryTabs.IndexOf(tabs[target]));
@@ -405,7 +409,8 @@ public sealed class BankOrganizerMod : IMod
 
     private int OneStyleFilter(Item item, EquipmentCapability eq, int styleTab)
     {
-        if (!_cfg.Enabled || !item.Id.Contains("OsR")) return styleTab;
+        // (OneStyleReady as for TabCount: without it there is no Junk tab to send anything to)
+        if (!_cfg.Enabled || !item.Id.Contains("OsR") || !OneStyleReady) return styleTab;
         var rule = RuleForTab(styleTab);
         if (rule == null) return styleTab;
         var matching = RulesFor(rule, Local2(eq.Type.Id)).ToList();
@@ -889,7 +894,9 @@ public sealed class BankOrganizerMod : IMod
         foreach (var item in inv.ItemRegistry.GetAllObjects())
         {
             int t = Classify(item);
-            if (t < 0) continue;
+            // Never Junk as an item's default tab: the game puts an item there when it comes back to the bank, also one the
+            // player is wearing now, past Inbox and the lock check. (Junk moved by Apply gets it from MoveStackToTab anyway.)
+            if (t < 0 || t == Junk) continue;
             inv.DefaultItemTabs[item] = tabs[t];
             n++;
         }
@@ -1036,7 +1043,9 @@ public sealed class BankOrganizerMod : IMod
         catch { }
     }
 
-    private bool OneStyleReady { get { EnsureOs(); return _recordOf != null && _ilvl != null && File.Exists(AffixFile()); } }
+    // Every member the filter reads must be found: with one missing, the affix lists would come back empty and every
+    // item with a rule would fail it. Then the filter (and the Junk tab) stays off instead.
+    private bool OneStyleReady { get { EnsureOs(); return _recordOf != null && _ilvl != null && _rarity != null && _affixes != null && _tier != null && _affixId != null && File.Exists(AffixFile()); } }
 
     // (item level, rarity 0-4 where 4 = Unique, affix quality, affixes) of a OneStyle item; default for other items.
     private OsInfo OneStyleStats(Item it)
@@ -1055,14 +1064,18 @@ public sealed class BankOrganizerMod : IMod
                     int ilvl = (int)(_ilvl.GetValue(rec) ?? 0);
                     int rarity = _rarity != null ? Convert.ToInt32(_rarity.GetValue(rec)) : 0;
                     int quality = 0;
-                    var afx = new List<(string, int)>();
-                    if (_affixes?.GetValue(rec) is System.Collections.IEnumerable list && _tier != null && _affixId != null)
+                    // null (not an empty list) when the affixes cannot be read: OneStyleFilter then leaves the item alone
+                    List<(string, int)>? afx = null;
+                    if (_rarity != null && _affixes?.GetValue(rec) is System.Collections.IEnumerable list && _tier != null && _affixId != null)
+                    {
+                        afx = new List<(string, int)>();
                         foreach (var af in list)
                         {
                             int tier = Convert.ToInt32(_tier.GetValue(af));
                             afx.Add((_affixId.GetValue(af)?.ToString() ?? "", tier));
                             quality += Math.Max(0, 6 - tier);
                         }
+                    }
                     res = new OsInfo(ilvl, rarity, quality, afx);
                 }
             }
